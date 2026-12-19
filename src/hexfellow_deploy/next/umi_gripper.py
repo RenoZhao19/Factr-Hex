@@ -32,7 +32,15 @@ OPEN_DEG = 33.
 FLOOR_DEG = 2.  # a grasp closes no further: about 12 mm between the pads
 TRAVEL_SPS, CLOSE_SPS = 340, 150  # steps/s: 30 deg/s to open, 13 deg/s to close on an object
 ACC = 20  # x100 steps/s^2
-GRIP_N = 5.  # mean fingertip force at which a grasp stops closing (2.5 N held the bottle loosely)
+CONTACT_N = 5.  # mean fingertip force at which the pads have met the object
+# Then each servo's goal moves past where its finger met the object, SQUEEZE_STEP_DEG at a time,
+# until the fingertips press GRIP_N or the goal is SQUEEZE_DEG past; it stays there, so the
+# servos keep pressing. A goal where the fingers stopped left them no error to press with: the
+# bottle pushed them open and slipped out (2026-12-11). 5 degrees past pressed 17 N and dented
+# the bottle. A servo held near full load for about 2 s switches its torque off.
+GRIP_N = 10.  # on 2026-12-11 the bottle was then held at 9.2 degrees, 11.8 N, undented
+SQUEEZE_DEG = 8.
+SQUEEZE_STEP_DEG = 2.
 
 
 def find():
@@ -81,6 +89,7 @@ class UmiGripper:
         termios.tcflush(self.fd, termios.TCIOFLUSH)
         self.buffer = b""
         self.raw = None  # the newest load-cell counts, tip L and tip R
+        self.met = None  # the opening at which the last grasp's pads met the object, degrees
         self.zero = None  # those counts with nothing between the pads
 
     # --- the board's frames
@@ -120,7 +129,8 @@ class UmiGripper:
         request = _packet(sid, instruction, params)
         for _ in range(3):
             os.write(self.fd, b"SRV>" + bytes([len(request)]) + request)
-            end = time.monotonic() + .05
+            # 0.2 s: inside a robot session this thread shares the process with the control loop.
+            end = time.monotonic() + .2
             while time.monotonic() < end:
                 for kind, payload in self._frames(.005):
                     if kind != "F" or len(payload) < 4:
@@ -147,10 +157,14 @@ class UmiGripper:
         """Mean finger angle by the servos, degrees."""
         return sum(degrees(sid, self.position(sid)) for sid in (1, 2)) / 2
 
+    def tips(self):
+        """Each fingertip's force in newtons since the last ``tare``, tip L and tip R."""
+        self._frames(.02)
+        return tuple((raw - zero) / span for raw, zero, span in zip(self.raw, self.zero, self.spans))
+
     def force(self):
         """Mean fingertip force in newtons since the last ``tare``."""
-        self._frames(.02)
-        return sum((raw - zero) / span for raw, zero, span in zip(self.raw, self.zero, self.spans)) / 2
+        return sum(self.tips()) / 2
 
     def tare(self):
         """Take the load cells' zero: nothing may press on the pads."""
@@ -181,21 +195,30 @@ class UmiGripper:
         self._wait(.3)
         self.tare()
 
-    def grasp(self, force=GRIP_N, floor=FLOOR_DEG):
-        """Close until the fingertips press ``force`` newtons on something, and hold there.
+    def grasp(self, force=GRIP_N, floor=FLOOR_DEG, squeeze=SQUEEZE_DEG):
+        """Close on an object and hold it pressing about ``force`` newtons (mean fingertip).
 
-        Returns (held, opening in degrees, newtons): ``held`` is false when the jaws
-        reached ``floor`` with nothing between them."""
+        The jaws close until the pads meet it (CONTACT_N); then each servo's goal moves past
+        where its finger met it, SQUEEZE_STEP_DEG at a time, until ``force`` or ``squeeze``
+        degrees past. Returns (held, opening in degrees, newtons): ``held`` is false when the
+        jaws reached ``floor`` with nothing between them."""
+        # The load cells' zero moves with the hand's posture and the cable: take it again here,
+        # the jaws open around the object and touching nothing.
+        self.tare()
         self._go(floor, CLOSE_SPS)
         end = time.monotonic() + 6.
         while time.monotonic() < end:
-            pressed = self.force()
-            if pressed >= force:
-                for sid in (1, 2):  # stop where the fingers are
-                    here = self.position(sid)
-                    self._servo(sid, 3, [41, ACC, here & 255, here >> 8, 0, 0, CLOSE_SPS & 255, CLOSE_SPS >> 8])
-                self._wait(.3)
-                return True, self.opening(), self.force()
+            if self.force() >= CONTACT_N:
+                met, past = {sid: degrees(sid, self.position(sid)) for sid in (1, 2)}, 0.
+                self.met = sum(met.values()) / 2
+                while True:
+                    past = min(squeeze, past + SQUEEZE_STEP_DEG)
+                    for sid in (1, 2):
+                        goal = steps(sid, max(floor, met[sid] - past))
+                        self._servo(sid, 3, [41, ACC, goal & 255, goal >> 8, 0, 0, CLOSE_SPS & 255, CLOSE_SPS >> 8])
+                    self._wait(.3)
+                    if past >= squeeze or self.force() >= force:
+                        return True, self.opening(), self.force()
             if self.opening() <= floor + .5:
                 break
         return False, self.opening(), self.force()

@@ -32,8 +32,9 @@ with one button.
   printed z but not where the hand goes.
 - The bottle stands upright on a table in front of the right arm. With the table top
   0.545 m high at lift 0.3 (the table of 2026-12-11) the arm reaches grasp points
-  within about x 0.38 to 0.54 m, y -0.35 to -0.05 m, z 0.62 to 0.76 m (base frame: x
-  forward, y to the robot's left, z up). `run` plans the reach before anything moves
+  within about x 0.38 to 0.54 m, y -0.35 to -0.15 m (-0.10 m from x 0.46 m), z 0.62 to
+  0.76 m (base frame: x forward, y to the robot's left, z up). Closer to the middle the
+  forearm would come against the chest. `run` plans the reach before anything moves
   and stops if the point is outside.
 - **The table edge must be at x 0.33 m or further, the table top no higher than
   0.55 m at lift 0.3.** On the way up from home the gripper stays behind x 0.26 m
@@ -87,9 +88,9 @@ curl -L -o configs/local/yolo11n.pt https://github.com/ultralytics/assets/releas
 
 **Reach.** `run` passes `next_hardware_demo.py` a reach to the grasp point with
 
-- `--reach-via`: a posture with the hand in front of the chest, the fingers pointing
-  forward and 20 degrees down and the jaws opening sideways, pinch point at
-  (0.25, -0.12, 0.44 + lift) m, reached joint by joint;
+- `--reach-via`: a posture with the hand in front of the right shoulder and the elbow
+  out to the side, the fingers pointing forward and 20 degrees down and the jaws opening
+  sideways, pinch point at (0.24, -0.32, 0.40 + lift) m, reached joint by joint;
 - `--reach-approach -0.094 0 0.034`: the last 10 cm go straight along the fingers;
 - `--reach-tool-offset -0.0557 0 -0.0032`: the UMI pinch point from the model TCP;
 - `--reach-lift 0.10` (`--pick-up`): 4.5 s after the arrival, in which the jaws close,
@@ -119,11 +120,18 @@ three pieces, made in about 5 ms when the session is armed
 
 1. Home to the via posture: every joint goes straight from its home angle to its via
    angle, all in the same time, starting and ending at rest. No kinematics at all;
-   the posture itself was found once, offline, by inverse kinematics.
+   the posture itself was found once, offline, by inverse kinematics: of the postures
+   that clear the table edge on the way and keep 2 cm from the body in the simulation
+   model, the one whose elbow hinge axis (joint 4) is nearest its direction at the zero
+   posture (all joints 0, the arm out to the side: straight up).
 2. Via posture to 10 cm before the bottle, then to the bottle: the pinch point moves
    on a straight line in 5 mm steps. Each step is solved by a few damped least-squares
    iterations of differential inverse kinematics: the arm's Jacobian says which joint
-   changes move the pinch point by the step while the hand keeps its orientation. The steps are
+   changes move the pinch point by the step while the hand keeps its orientation. Before
+   each step the arm also turns in the hand's null space, by at most 0.01 rad, so that
+   the elbow's hinge axis turns toward straight up and joints within 0.3 rad of a limit
+   turn back: the smallest joint motion alone would let the elbow swing in against the
+   chest. At today's bottle positions this keeps the elbow 5 to 7 cm further out. The steps are
    then timed (quintic, at rest at both ends of each line) under the hand and joint
    speed limits.
 3. The lift: the same lines, 10 cm up and back.
@@ -136,8 +144,14 @@ not given.
 
 **Gripper.** The jaws open to 33 degrees (10 cm between the pads) before the session
 starts and the load cells are zeroed there. One second after the reach reports its
-arrival they close at 13 deg/s and stop where the mean fingertip force reaches 5 N
-(`--grip-force`; 2.5 N held the bottle loosely). When the lift has set the bottle down
+arrival the load cells are zeroed again (their zero moves with the hand's posture and
+the cable), then the jaws close at 13 deg/s until the mean fingertip force reaches 5 N:
+the pads have met the bottle. The servos' goal then moves past that point 2 degrees at a time
+until the fingertips press 10 N (`--grip-force`), at most 8 degrees (`--squeeze`), and
+stays there, so they keep pressing: the bottle of 2026-12-11 was held at 11.8 N, not
+dented. A goal where the fingers stopped left them no error to press with, and the bottle
+slipped out; 5 degrees past pressed 17 N and dented it. The panel shows, and `gripper.log` in the
+run folder keeps, where the pads met it and each fingertip's force, or the gripper's error. When the lift has set the bottle down
 they open and the session is ended. With `--pick-up 0` they stay closed until the
 session has ended and Enter is pressed. The board has no watchdog: with torque
 on the servos hold until released; `next_grasp.py gripper release` switches it off.

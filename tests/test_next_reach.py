@@ -8,7 +8,7 @@ import pytest
 
 from hexfellow_deploy.next.hardware_runtime import DemoEngine
 from hexfellow_deploy.next.live import CausalArmSampler
-from hexfellow_deploy.next.reach import Reach, hand_line, path_bias
+from hexfellow_deploy.next.reach import LIMIT_ZONE_RAD, Reach, elbow_axis, elbow_turn, hand_line, path_bias
 from hexfellow_deploy.robot.joints import JOINTS
 from hexfellow_deploy.robotics.hardware.reference_shaper import ReferenceShaper, ShaperSettings
 
@@ -223,6 +223,27 @@ def test_path_is_a_straight_line_of_the_tool_point_with_the_hand_orientation_kep
         assert distance_from_path(tool_point(engine, q), [start, start + MOVE]) < 2e-5
         np.testing.assert_allclose(kinematics.pose("right").rotation, rotation, atol=2e-4)
     np.testing.assert_allclose(tool_point(engine, np.r_[Q0[:7], rows[-1]]), start + MOVE, atol=2e-5)
+
+
+def test_elbow_turn_keeps_the_hand_turns_the_elbow_axis_and_backs_off_a_joint_limit():
+    engine, _, _ = run_reach(ticks=5)
+    kinematics, up = engine.kinematics, np.array([0., 0., 1.])
+    q = Q0.copy()
+    kinematics.update(dict(zip(JOINTS, np.r_[LIFT, q])))
+    hand, axis = kinematics.pose("right"), elbow_axis(kinematics, "right")
+    step = elbow_turn(kinematics, "right", up)
+    assert 0. < np.linalg.norm(step) <= .01 + 1e-12
+    q[RIGHT] += step
+    kinematics.update(dict(zip(JOINTS, np.r_[LIFT, q])))
+    moved = kinematics.pose("right")
+    assert np.linalg.norm(moved.translation - hand.translation) < 2e-5  # second order only
+    assert elbow_axis(kinematics, "right") @ up > axis @ up
+    # A joint inside LIMIT_ZONE_RAD of its limit is turned back from it.
+    q = Q0.copy()
+    high = kinematics.model.upperPositionLimit[kinematics.arm_indices["right"]]
+    q[13] = high[6] - .2 * LIMIT_ZONE_RAD
+    kinematics.update(dict(zip(JOINTS, np.r_[LIFT, q])))
+    assert elbow_turn(kinematics, "right", elbow_axis(kinematics, "right"))[6] < 0.
 
 
 def test_preview_and_plot_tools_describe_a_pushed_reach(tmp_path, capsys):

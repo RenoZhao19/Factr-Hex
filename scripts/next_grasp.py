@@ -22,6 +22,7 @@ import json
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -30,12 +31,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "leader_tools"), str(ROOT / "scripts")]
 
 # Right arm, model radians: fingers pointing forward (+x) and 20 degrees down, jaws opening
-# sideways (along y); the pinch point is then at (0.25, -0.12, 0.44 + lift) m, in front of
-# the chest. Found by IK for the largest joint margins (0.40 rad) among the postures the
-# arm reaches from home without the gripper going past x 0.26 m below 6 cm over a table
-# 0.545 m high: the table's edge is at x 0.355 m. From it, straight lines with this hand
-# orientation reach about x 0.38 to 0.54, y -0.35 to -0.05, z 0.62 to 0.76 m at lift 0.3.
-VIA = (-2.2359, 1.7066, -1.2012, 1.7777, 0.2346, -0.0447, -0.3286)
+# sideways (along y); the pinch point is then at (0.24, -0.32, 0.40 + lift) m, in front of
+# the right shoulder. Found once by IK among the postures the arm reaches from home without
+# the gripper going past x 0.26 m below 6 cm over a table 0.545 m high (the table's edge is
+# at x 0.355 m) and that stay 2 cm from the body in the simulation model: the one whose
+# elbow hinge axis (joint 4) is nearest its direction at the zero posture, straight up
+# (77 degrees off; 109 for the via before 2026-12-11, whose forearm touched the chest in
+# the model). The elbow is out to the side, and the lines from here keep turning it out
+# (reach.elbow_turn). They reach x 0.38 to 0.54, y -0.35 to -0.15, z 0.62 to 0.76 m at
+# lift 0.3, and y -0.10 from x 0.46.
+VIA = (-2.2302, 1.0822, -1.3464, 1.6697, -0.3975, -0.3176, -0.2574)
 # The UMI gripper's pinch point from the model TCP, in TCP axes, metres (its CAD on the
 # wrist bracket: (-55.7, 0.0, 126.8) mm in the tool frame, whose TCP is 130 mm out).
 PINCH = (-.0557, 0., -.0032)
@@ -138,7 +143,8 @@ def check_reach(target, lift, pick_up=0., hand_speed=HAND_SPEED, reference_speed
                                    **dict(how, joint_speed=.65 * reference_speed)).increments)
     except ValueError as error:
         raise SystemExit(f"The arm cannot make this reach: {error}\n"
-                         "At lift 0.3 it reaches about x 0.38-0.54, y -0.35 to -0.05, z 0.62-0.76 m")
+                         "At lift 0.3 it reaches about x 0.38-0.54, y -0.35 to -0.15 (-0.10 from x 0.46), "
+                         "z 0.62-0.76 m")
     print(f"Reach planned: {.01 * rows:.0f} s of motion from home", flush=True)
 
 
@@ -157,21 +163,28 @@ def session_defaults(rest):
     return [word for option in missing for word in (option, str(known[option]))]
 
 
-def gripper_steps(gripper, force, say, finish):
+def gripper_steps(gripper, force, squeeze, say, finish):
     """A console's ``publish``: closes the jaws when the reach has arrived and, when the lift
     has set the object down again, opens them and ends the session. Each once, off the control loop."""
     started, threads = set(), []
 
     def act(stage):
-        if stage == "reach":
-            time.sleep(1.)  # the arm settles on the target first
-            held, opening, newtons = gripper.grasp(force)
-            say(f"Gripper {'holds the object' if held else 'closed on nothing'}: {opening:.1f} deg, {newtons:.1f} N")
-        else:
-            gripper.open()
-            gripper.release()
-            say("Set down and released")
-            finish()
+        try:
+            if stage == "reach":
+                time.sleep(1.)  # the arm settles on the target first
+                held, opening, newtons = gripper.grasp(force, squeeze=squeeze)
+                tips = " and ".join(f"{tip:.1f}" for tip in gripper.tips())
+                say(f"Gripper {'holds the object' if held else 'closed on nothing'}: {opening:.1f} deg, "
+                    f"{newtons:.1f} N (tips {tips} N)"
+                    + ("" if gripper.met is None else f"; the pads met it at {gripper.met:.1f} deg"))
+            else:
+                gripper.open()
+                gripper.release()
+                say("Set down and released")
+                finish()
+        except Exception as error:
+            say(f"Gripper failed: {type(error).__name__}: {error}")
+            raise
 
     def publish(state):
         reach = state.get("reach") or {}
@@ -206,6 +219,9 @@ def run(args, rest):
         def say(self, text):
             self.said = text
             print(text + ("" if args.panel else ". Q ends the session"), flush=True)
+            with suppress(OSError):
+                with open(Path(args.output) / "gripper.log", "a") as log:
+                    log.write(f"{time.strftime('%H:%M:%S')} {text}\n")
 
         def publish(self, state):
             if args.panel:
@@ -223,7 +239,8 @@ def run(args, rest):
 
     console = GraspConsole()
     if gripper is not None:
-        console.steps = gripper_steps(gripper, args.grip_force, console.say, lambda: console.events.put("finish"))
+        console.steps = gripper_steps(gripper, args.grip_force, args.squeeze, console.say,
+                                      lambda: console.events.put("finish"))
     argv = [*session_defaults(rest), "--mode", "compliance", "--arm", "right",
             "--lift-position", str(args.lift_position), "--output", str(args.output),
             "--reach", *map(str, target), "--reach-via", *map(str, VIA),
@@ -255,8 +272,10 @@ def bench(args):
         elif args.action == "grasp":
             gripper.open()
             input("Jaws open. Put the object between them, then Enter closes on it ")
-            held, opening, force = gripper.grasp(args.grip_force)
-            print(f"{'Holds the object' if held else 'Closed on nothing'}: {opening:.1f} deg, {force:.1f} N")
+            held, opening, force = gripper.grasp(args.grip_force, squeeze=args.squeeze)
+            print(f"{'Holds the object' if held else 'Closed on nothing'}: {opening:.1f} deg, {force:.1f} N "
+                  f"(tips {' and '.join(f'{tip:.1f}' for tip in gripper.tips())} N)"
+                  + ("" if gripper.met is None else f"; the pads met it at {gripper.met:.1f} deg"))
             input("Hold the object, then Enter opens the gripper ")
             gripper.open()
             gripper.release()
@@ -297,8 +316,11 @@ def main(argv=None):
     hand = commands.add_parser("gripper")
     hand.add_argument("action", choices=("open", "grasp", "release", "read"))
     for command in (whole, hand):
-        command.add_argument("--grip-force", type=float, default=5.,
-                             help="Mean fingertip force at which the jaws stop closing, newtons")
+        command.add_argument("--grip-force", type=float, default=10.,
+                             help="Mean fingertip force to hold the object with, newtons")
+        command.add_argument("--squeeze", type=float, default=8., metavar="DEG",
+                             help="The servos' goal goes at most this far past where the pads met the object, "
+                                  "degrees, 2 at a time until the grip force")
     args, rest = parser.parse_known_args(argv)
     if args.command == "run":
         return run(args, rest)

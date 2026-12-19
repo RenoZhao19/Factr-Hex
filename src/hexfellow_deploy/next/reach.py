@@ -19,6 +19,7 @@ import math
 
 import numpy as np
 
+from hexfellow_deploy.robot.assembly import LEFT, RIGHT
 from hexfellow_deploy.robot.joints import JOINTS
 
 _ARM14 = {"left": slice(0, 7), "right": slice(7, 14)}
@@ -53,14 +54,55 @@ BIAS_ROWS = 101
 # Smallest singular value of the hand Jacobian below which the arm is called
 # stretched out straight: the home posture with joint 4 at zero gives 0.001.
 STRETCHED = .02
+# A line that starts at a via turns the elbow's hinge axis (joint 4) toward its direction at
+# the zero posture, in the hand's null space, by up to this much per 5 mm. Without it the
+# line's smallest joint motion lets the elbow swing in against the chest.
+ELBOW_STEP_RAD = .01
+ELBOW_GAIN = .05
+# Within this of a model joint limit the same step also pushes that joint back.
+LIMIT_ZONE_RAD = .3
 
 
-def hand_line(kinematics, side, lift, q14, points, tool_offset=(0., 0., 0.), spacing=SPACING_M):
+def _arm_axes(kinematics, side):
+    """Each arm joint's axis in the base frame as it turns the elbow's (joint 4's) hinge.
+
+    Column 3 is the elbow's own axis; the joints after the elbow give zero columns."""
+    import pinocchio as pin
+    model, data = kinematics.model, kinematics.data
+    names = {"left": LEFT, "right": RIGHT}[side]
+    columns = [model.joints[model.getJointId(name)].idx_v for name in names]
+    pin.computeJointJacobians(model, data, kinematics.q)
+    return pin.getJointJacobian(model, data, model.getJointId(names[3]), pin.ReferenceFrame.WORLD)[3:, columns]
+
+
+def elbow_axis(kinematics, side):
+    """The elbow's hinge axis, base frame, at the posture last given to ``kinematics``."""
+    return _arm_axes(kinematics, side)[:, 3]
+
+
+def elbow_turn(kinematics, side, toward):
+    """Arm joint step, in the hand's null space, that turns the elbow's hinge axis toward ``toward``.
+
+    Uses the posture last given to ``kinematics``; the hand does not move to first order."""
+    axes = _arm_axes(kinematics, side)
+    gradient = np.cross(axes.T, axes[:, 3]) @ np.asarray(toward, dtype=float)
+    columns = kinematics.arm_indices[side]
+    q = kinematics.q[columns]
+    low, high = kinematics.model.lowerPositionLimit[columns], kinematics.model.upperPositionLimit[columns]
+    gradient += (np.maximum(0., LIMIT_ZONE_RAD - (q - low)) - np.maximum(0., LIMIT_ZONE_RAD - (high - q))) / LIMIT_ZONE_RAD
+    jacobian = kinematics.jacobian(side)
+    step = ELBOW_GAIN * (gradient - np.linalg.pinv(jacobian) @ (jacobian @ gradient))
+    size = np.linalg.norm(step)
+    return step if size <= ELBOW_STEP_RAD else step * ELBOW_STEP_RAD / size
+
+
+def hand_line(kinematics, side, lift, q14, points, tool_offset=(0., 0., 0.), spacing=SPACING_M, elbow=None):
     """Arm joint rows that take the tool point through ``points`` along straight lines.
 
     ``points`` are base-frame metres; ``tool_offset`` is from the model TCP to the
-    tool point in TCP axes. Returns the rows (the first is the given posture) and
-    the row index at which each point is reached.
+    tool point in TCP axes. With ``elbow``, a base-frame direction, the elbow's hinge
+    axis is turned toward it as the hand moves. Returns the rows (the first is the
+    given posture) and the row index at which each point is reached.
     """
     import pinocchio as pin
 
@@ -82,6 +124,9 @@ def hand_line(kinematics, side, lift, q14, points, tool_offset=(0., 0., 0.), spa
         count = max(1, math.ceil(np.linalg.norm(point - tool) / spacing))
         for k in range(1, count + 1):
             wanted = tool + (point - tool) * k / count - carried
+            if elbow is not None:
+                pose()
+                q[arm] += elbow_turn(kinematics, side, elbow)
             for _ in range(30):
                 now = pose()
                 error = np.r_[wanted - now.translation, pin.log3(rotation @ now.rotation.T)]
@@ -181,13 +226,19 @@ class Reach:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         q14 = q14_measured = np.array(q14, dtype=float)
         q14 = q14.copy()
-        first = np.zeros((1, 7))
+        first, elbow = np.zeros((1, 7)), None
         if via is not None:
-            # Joint by joint to the via posture; the line is solved from there.
+            # Joint by joint to the via posture; the line is solved from there and turns the
+            # elbow's hinge axis toward where it points at the zero posture (all joints 0,
+            # the arm out to the side): the elbow stays out, away from the chest.
             leg = joint_leg(q14[_ARM14[side]], via, via_speed or joint_speed)
             first = leg - leg[0]
+            zero = q14.copy()
+            zero[_ARM14[side]] = 0.
+            kinematics.update(dict(zip(JOINTS, np.r_[lift, zero])))
+            elbow = elbow_axis(kinematics, side)
             q14[_ARM14[side]] = via
-        rows, marks = hand_line(kinematics, side, lift, q14, points, tool_offset)
+        rows, marks = hand_line(kinematics, side, lift, q14, points, tool_offset, elbow=elbow)
         kinematics.update(dict(zip(JOINTS, np.r_[lift, q14])))
         pose = kinematics.pose(side)
         corners = np.vstack([pose.translation + pose.rotation @ np.asarray(tool_offset, dtype=float), points])

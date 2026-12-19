@@ -18,7 +18,8 @@ import next_grasp
 import next_reach
 from hexfellow_deploy.next import target_camera as camera
 from hexfellow_deploy.next import umi_gripper
-from hexfellow_deploy.next.reach import JOINTS, Reach
+from hexfellow_deploy.next.reach import JOINTS, Reach, elbow_axis
+from hexfellow_deploy.robot.assembly import RIGHT
 
 LIFT = .3
 
@@ -248,7 +249,7 @@ class Board(threading.Thread):
             now = time.monotonic()
             for sid in (1, 2):
                 step = np.clip(self.goal[sid] - self.position[sid], -1, 1) * self.speed[sid] * (now - last)
-                blocked = (self.object_deg is not None and self.opening() < self.object_deg - 2.
+                blocked = (self.object_deg is not None and self.opening() < self.object_deg - 3.
                            and step * umi_gripper.OPEN_SIGN[sid] < 0)
                 if self.torque[sid] and not blocked:
                     self.position[sid] += step if abs(step) < abs(self.goal[sid] - self.position[sid]) else (
@@ -293,15 +294,19 @@ def board(request):
 
 
 @pytest.mark.parametrize("board", [20.], indirect=True)  # a 6 cm bottle
-def test_gripper_opens_closes_until_the_fingertips_press_and_holds_there(board):
+def test_gripper_opens_closes_until_the_fingertips_press_and_keeps_pressing(board):
     gripper = umi_gripper.UmiGripper(board.path, "0052004a4232500320313658")
     assert abs(gripper.opening() - 26.4) < .2 and board.torque == {1: 0, 2: 0}
     gripper.open()
     assert abs(gripper.opening() - 33.) < 1. and board.torque == {1: 1, 2: 1} and abs(gripper.force()) < .1
     held, opening, force = gripper.grasp()
-    assert held and 18. < opening < 19.2 and umi_gripper.GRIP_N <= force < 9.
+    # The pads meet the bottle at 19 degrees (5 N). The first 2 degree step presses it to 17 degrees,
+    # where it stops them at 15 N, above 10 N: the goal goes no further and they keep pressing.
+    assert held and 16.8 < opening < 17.3 and force >= umi_gripper.GRIP_N and 18.6 < gripper.met < 19.2
+    for sid in (1, 2):
+        assert 16. < umi_gripper.degrees(sid, board.goal[sid]) < 17.1
     gripper._wait(.3)
-    assert abs(gripper.opening() - opening) < .2  # it stays there
+    assert abs(gripper.opening() - opening) < .2 and gripper.force() > umi_gripper.GRIP_N  # it stays there
     gripper.release()
     assert board.torque == {1: 0, 2: 0}
     gripper.close()
@@ -326,7 +331,14 @@ def test_reach_from_home_brings_the_pinch_point_onto_the_bottle_fingers_forward_
     pinch = next_reach.tool_points(kinematics, "right", LIFT, rows, next_grasp.PINCH)
     np.testing.assert_allclose(pinch[-1], target, atol=2e-4)
     at_via = int(np.argmin(np.abs(rows[:, 7:] - next_grasp.VIA).max(axis=1)))
-    np.testing.assert_allclose(pinch[at_via], [.25, -.12, .44 + LIFT], atol=2e-3)
+    np.testing.assert_allclose(pinch[at_via], [.24, -.32, .40 + LIFT], atol=2e-3)
+    # The elbow is out to the side of the right shoulder at the via and, at this bottle near the
+    # middle, not inside it (the earlier via: 4 cm inside, its hinge axis 98 degrees off straight up).
+    for row, out in ((rows[at_via], .1), (rows[-1], -.005)):
+        kinematics.update(dict(zip(JOINTS, np.r_[LIFT, row])))
+        assert elbow_axis(kinematics, "right")[2] > .1  # within 84 degrees of straight up, as at the zero posture
+        shoulder, elbow = (kinematics.data.oMi[kinematics.model.getJointId(RIGHT[j])].translation for j in (1, 3))
+        assert elbow[1] < shoulder[1] - out
     fingers = np.array([np.cos(np.deg2rad(20.)), 0., -np.sin(np.deg2rad(20.))])
     np.testing.assert_allclose(next_grasp.APPROACH, -.10 * fingers, atol=1e-3)
     # The last 10 cm go straight along the fingers.
@@ -348,7 +360,10 @@ def test_reach_from_home_brings_the_pinch_point_onto_the_bottle_fingers_forward_
 
 
 class FakeGripper:
-    calls = []
+    calls, met = [], 19.
+
+    def tips(self):
+        return 5.4, 5.8
 
     def open(self):
         self.calls.append("open")
@@ -356,8 +371,8 @@ class FakeGripper:
     def opening(self):
         return 33.
 
-    def grasp(self, force):
-        self.calls.append(("grasp", force))
+    def grasp(self, force, squeeze):
+        self.calls.append(("grasp", force, squeeze))
         return True, 18.9, 5.6
 
     def release(self):
@@ -392,7 +407,7 @@ def test_run_reaches_grasps_on_arrival_and_after_the_lift_opens_the_jaws_and_end
         for _ in range(2):  # arrived: the jaws close, once
             reach("reach", True)
         console.steps.threads[0].join()
-        assert FakeGripper.calls == ["open", ("grasp", 5.)] and console.poll() == []
+        assert FakeGripper.calls == ["open", ("grasp", 10., 8.)] and console.poll() == []
         reach("lift", False)
         reach("lift", True)  # set down again: the jaws open and the session is asked to end
         console.steps.threads[1].join()
@@ -400,7 +415,7 @@ def test_run_reaches_grasps_on_arrival_and_after_the_lift_opens_the_jaws_and_end
         return 0
 
     assert fake_run(monkeypatch, session) == 0
-    assert FakeGripper.calls == ["open", ("grasp", 5.), "open", "release", "close"]
+    assert FakeGripper.calls == ["open", ("grasp", 10., 8.), "open", "release", "close"]
     argv = seen["argv"]
     reach = argv.index("--reach")
     assert [float(word) for word in argv[reach + 1:reach + 4]] == [.45, -.1, .64]
@@ -419,11 +434,11 @@ def test_without_the_lift_the_jaws_stay_closed_until_the_session_has_ended(monke
         assert argv[argv.index("--reach-lift") + 1] == "0.0" and argv[argv.index("--reach-speed") + 1] == "0.05"
         console.publish(dict(reach=dict(stage="reach", done=True)))
         console.steps.threads[0].join()
-        assert FakeGripper.calls == ["open", ("grasp", 3.)]
+        assert FakeGripper.calls == ["open", ("grasp", 3., 7.)]
         return 0
 
-    assert fake_run(monkeypatch, session, "--pick-up", "0", "--grip-force", "3", "--reach-speed", "0.05") == 0
-    assert FakeGripper.calls == ["open", ("grasp", 3.), "open", "release", "close"]
+    assert fake_run(monkeypatch, session, "--pick-up", "0", "--grip-force", "3", "--squeeze", "7", "--reach-speed", "0.05") == 0
+    assert FakeGripper.calls == ["open", ("grasp", 3., 7.), "open", "release", "close"]
 
 
 def test_soft_gives_the_session_softer_springs_and_a_narrower_deadband_and_firm_leaves_its_springs(monkeypatch):
@@ -589,3 +604,13 @@ def test_execute_reaches_for_the_cameras_point_and_the_camera_only_shows_the_pic
     words = FakeChild.made[2].command
     assert words[2:5] == ["run", "--panel", "--soft"] and panel.status()["grasp"]["soft"]
     assert words[words.index("--max-excursion") + 1] == "0.5" and panel.status()["grasp"]["travel"] == .5
+
+
+def test_a_gripper_that_fails_on_the_way_says_so_on_the_panel(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+    broken, said = FakeGripper(), []
+    broken.grasp = lambda force, squeeze: (_ for _ in ()).throw(RuntimeError("UMI gripper servo 1 did not answer"))
+    publish = next_grasp.gripper_steps(broken, 10., 8., said.append, lambda: None)
+    publish({"reach": {"stage": "reach", "done": True}})
+    publish.threads[-1].join()
+    assert said == ["Gripper failed: RuntimeError: UMI gripper servo 1 did not answer"]
